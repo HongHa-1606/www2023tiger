@@ -320,6 +320,10 @@ def load_jodie_data(
                InteractionData, InteractionData, InteractionData, InteractionData]:
     """
     Load Jodie data.
+
+    The temporal training split keeps every event at or before ``val_time``.
+    Nodes absent from this complete training window are used to identify
+    inductive validation and test events.
     """
     root = pathlib.Path(root)
     graph_df = pd.read_csv(root / 'data/ml_{}.csv'.format(name))
@@ -343,25 +347,8 @@ def load_jodie_data(
 
     full_data = InteractionData(src, dst, ts, eids, labels)
 
-    random.seed(data_seed)  # use seed=2020 as TGAT and TGN did
-
     node_set = set(src) | set(dst)
-    n_total_nodes = len(node_set)
-
-    # nodes that appear at inference time
-    inference_node_set = set(src[ts > val_time]).union(set(dst[ts > val_time]))
-    # sample (0.1 * n_total_nodes) and remove them from training data
-    # these nodes are a part of inductive nodes
-    # NB: potential bug: 0 being selected?
-    part_inductive_node_set = set(random.sample(
-        inference_node_set, int(0.1 * n_total_nodes)))
-
-    # training data: no later than val_time, and contains no inductive nodes
-    part_inductive_src_mask = graph_df.u.isin(part_inductive_node_set).values
-    part_inductive_dst_mask = graph_df.i.isin(part_inductive_node_set).values
-    part_inductive_edge_mask = np.logical_and(
-        ~part_inductive_src_mask, ~part_inductive_dst_mask)
-    train_data_mask = np.logical_and(ts <= val_time, part_inductive_edge_mask)
+    train_data_mask = ts <= val_time
 
     train_data = InteractionData(
         *[x[train_data_mask] for x in [src, dst, ts, eids, labels]],
@@ -370,7 +357,6 @@ def load_jodie_data(
 
     # inductive nodes: not being observed during training phase
     train_node_set = set(train_data.src) | set(train_data.dst)
-    assert len(train_node_set & part_inductive_node_set) == 0
     inductive_node_set = node_set - train_node_set
 
     # valid/test data mask

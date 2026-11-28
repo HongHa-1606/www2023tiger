@@ -16,7 +16,7 @@ from torch.utils.data import DataLoader
 from CHANGELOG import MODEL_VERSION
 from tiger.data.data_loader import GraphCollator, load_jodie_data
 from tiger.data.graph import Graph
-from tiger.eval_utils import eval_edge_prediction, warmup
+from tiger.eval_utils import eval_edge_prediction, eval_edge_ranking, warmup
 from tiger.model.feature_getter import NumericalFeature
 from tiger.model.restarters import SeqRestarter, StaticRestarter
 from tiger.model.tiger import TIGER
@@ -261,8 +261,26 @@ def run(rank, world_size, *, prefix,
             model, ind_test_dl, device, restart_mode,
             uptodate_nodes=uptodate_nodes.copy()
         )
+        model.load_memory_state(memory_state_val_end)
+        ranking_metrics = eval_edge_ranking(
+            model, test_dl, device, full_data, train_data, restart_mode,
+            uptodate_nodes=uptodate_nodes.copy(),
+            candidate_count=100, seed=seed
+        )
         logger.info(f'[Test]     ap: {    test_ap:.4f}     auc: {    test_auc:.4f}')
         logger.info(f'[Test] ind ap: {ind_test_ap:.4f} ind auc: {ind_test_auc:.4f}')
+        for row in ranking_metrics:
+            ap = "NA" if row["ap"] is None else f"{row['ap']:.4f}"
+            auc = "NA" if row["auc"] is None else f"{row['auc']:.4f}"
+            mrr = "NA" if row["mrr"] is None else f"{row['mrr']:.4f}"
+            hits_at_10 = (
+                "NA" if row["hits_at_10"] is None else f"{row['hits_at_10']:.4f}"
+            )
+            logger.info(
+                f"[Ranking/{row['negative_type']}/{row['scope']}] "
+                f"events={row['events']} AP={ap} AUC={auc} "
+                f"MRR={mrr} Hits@10={hits_at_10}"
+            )
 
         # Save results for this run
         pickle.dump({
@@ -274,6 +292,7 @@ def run(rank, world_size, *, prefix,
         "ind_test_ap": ind_test_ap,
         "test_auc": test_auc,
         "ind_test_auc": ind_test_auc,
+        "ranking_metrics": ranking_metrics,
         "epoch_times": epoch_times,
         "train_losses": train_losses,
         "total_epoch_times": total_epoch_times
@@ -286,7 +305,8 @@ def run(rank, world_size, *, prefix,
             val_ap=best_val_ap, ind_val_ap=best_ind_val_ap, 
             val_auc=best_val_auc, ind_val_auc=best_ind_val_auc,
             test_ap=test_ap, test_auc=test_auc,
-            ind_test_ap=ind_test_ap, ind_test_auc=ind_test_auc
+            ind_test_ap=ind_test_ap, ind_test_auc=ind_test_auc,
+            ranking_metrics=ranking_metrics
         )
         json.dump(results, open(RESULT_SAVE_PATH, 'w'))
 
