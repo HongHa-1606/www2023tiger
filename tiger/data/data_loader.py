@@ -1,3 +1,4 @@
+import json
 import pathlib
 import random
 from typing import List, Optional, Tuple
@@ -9,6 +10,10 @@ from torch.utils.data import Dataset, Sampler
 
 from ..model.utils import (anonymized_reindex, select_latest_nids,
                            set_anonymized_encoding)
+from ..temporal_protocol import (
+    PROTOCOL_SEEDS,
+    save_protocol_artifacts,
+)
 from .data_classes import (ComputationGraph, HitData, RestartData,
                            SeqRestartData, StaticRestartData, WalkRestartData)
 from .graph import Graph
@@ -246,9 +251,7 @@ class InteractionData(Dataset):
     def get_neg_dst_item(self, i) -> int:
         if self.eval:
             return self.neg_dst[i]
-        else:
-            _, neg_dst = self.neg_dst_sampler.sample(1)
-        return neg_dst.item()
+        return self.neg_dst_sampler.sample_for(int(self.src[i]), int(self.dst[i]))
 
     def __getitem__(self, i) -> Tuple[int, int, int, float, int, int]:
         return (self.src[i], self.dst[i], self.get_neg_dst_item(i),
@@ -287,11 +290,22 @@ class RandEdgeSampler:
         self.rng = np.random.RandomState(self.seed)
         self.src_list = np.unique(src_list)
         self.dst_list = np.unique(dst_list)
+        self.node_list = np.unique(np.concatenate([self.src_list, self.dst_list]))
 
     def sample(self, size: int) -> Tuple[np.ndarray, np.ndarray]:
         src_index = self.rng.randint(0, len(self.src_list), size)
         dst_index = self.rng.randint(0, len(self.dst_list), size)
         return self.src_list[src_index], self.dst_list[dst_index]
+
+    def sample_for(self, src: int, dst: int) -> int:
+        candidates = self.node_list[
+            (self.node_list != int(src)) & (self.node_list != int(dst))
+        ]
+        if not len(candidates):
+            raise ValueError(
+                f"No training negative candidate remains for edge ({src}, {dst})."
+            )
+        return int(self.rng.choice(candidates))
 
     def reset_random_state(self):
         self.rng = np.random.RandomState(self.seed)
@@ -321,12 +335,13 @@ def load_jodie_data(
     """
     Load Jodie data.
 
-    The temporal training split keeps every event at or before ``val_time``.
-    Nodes absent from this complete training window are used to identify
-    inductive validation and test events.
+    The q70/q85 split comes from the saved temporal protocol. Held-out nodes
+    are excluded from training and mark the inductive validation/test subset.
     """
     root = pathlib.Path(root)
     graph_df = pd.read_csv(root / 'data/ml_{}.csv'.format(name))
+    event_order = ["ts", "revid" if "revid" in graph_df.columns else "idx"]
+    graph_df = graph_df.sort_values(event_order, kind="mergesort").reset_index(drop=True)
     if (root / 'data/ml_{}.npy'.format(name)).exists():
         efeats = np.load(root / 'data/ml_{}.npy'.format(name))
     else:
@@ -336,8 +351,26 @@ def load_jodie_data(
     else:
         nfeats = None
     
-    # default 0.7, 0.85
-    val_time, test_time = list(np.quantile(graph_df.ts, [val_p, test_p]))
+    protocol_dir = root / "data"
+    protocol_config_path = protocol_dir / "temporal_protocol.json"
+    negative_paths = [
+        protocol_dir / f"evaluation_negatives_seed{seed}.csv.gz"
+        for seed in PROTOCOL_SEEDS
+    ]
+    if not protocol_config_path.exists() or not all(path.exists() for path in negative_paths):
+        save_protocol_artifacts(graph_df, protocol_dir, seeds=PROTOCOL_SEEDS)
+    with protocol_config_path.open("r", encoding="utf-8") as f:
+        protocol_config = json.load(f)
+
+    val_time = float(protocol_config["q70"])
+    test_time = float(protocol_config["q85"])
+    if not 0.0 < val_p < test_p < 1.0:
+        raise ValueError("Require 0 < val_p < test_p < 1.")
+    if val_p != float(protocol_config["train_quantile"]) or \
+            test_p != float(protocol_config["validation_quantile"]):
+        raise ValueError(
+            "The loader quantiles must match temporal_protocol.json."
+        )
 
     src = graph_df.u.values
     dst = graph_df.i.values
@@ -347,17 +380,21 @@ def load_jodie_data(
 
     full_data = InteractionData(src, dst, ts, eids, labels)
 
-    node_set = set(src) | set(dst)
-    train_data_mask = ts <= val_time
+    hidden_nodes = set(map(int, protocol_config["hidden_nodes"]))
+    touches_hidden = np.isin(src, list(hidden_nodes)) | np.isin(
+        dst, list(hidden_nodes)
+    )
+    train_data_mask = (ts <= val_time) & ~touches_hidden
 
     train_data = InteractionData(
         *[x[train_data_mask] for x in [src, dst, ts, eids, labels]],
         seed=train_seed, eval=False
     )
 
-    # inductive nodes: not being observed during training phase
     train_node_set = set(train_data.src) | set(train_data.dst)
-    inductive_node_set = node_set - train_node_set
+    if train_node_set & hidden_nodes:
+        raise AssertionError("A held-out node remains in the training data.")
+    inductive_node_set = hidden_nodes
 
     # valid/test data mask
     val_data_mask = np.logical_and(ts <= test_time, ts > val_time)
@@ -385,6 +422,55 @@ def load_jodie_data(
         *[x[inductive_test_data_mask] for x in [src, dst, ts, eids, labels]],
         seed=3, eval=True
     )
+
+    protocol_seed = (
+        train_seed if train_seed in PROTOCOL_SEEDS
+        else PROTOCOL_SEEDS[train_seed % len(PROTOCOL_SEEDS)]
+    )
+    negative_path = protocol_dir / f"evaluation_negatives_seed{protocol_seed}.csv.gz"
+    if not negative_path.exists():
+        raise FileNotFoundError(
+            f"Missing pre-generated evaluation negatives: {negative_path}"
+        )
+    negative_samples = pd.read_csv(negative_path)
+    random_one = negative_samples[
+        (negative_samples["mode"] == "random")
+        & (negative_samples["candidate_index"] == 0)
+    ].set_index("event_id")["negative_dst"]
+
+    val_data.protocol_history_data = val_data
+    test_data.protocol_history_data = test_data
+
+    def attach_protocol_data(data, split_name, history_data):
+        data.protocol_negatives = negative_samples[
+            negative_samples["split"] == split_name
+        ].copy()
+        data.protocol_metadata = metadata_by_event.reindex(data.eids)
+        data.protocol_history_data = history_data
+        data.protocol_seed = protocol_seed
+        data.protocol_split = split_name
+        data.protocol_batch_size = int(
+            protocol_config.get("evaluation_batch_size", 64)
+        )
+        data.train_node_set = train_node_set
+        data.hidden_node_set = hidden_nodes
+        missing_ids = [int(eid) for eid in data.eids if int(eid) not in random_one]
+        if missing_ids:
+            raise ValueError(
+                f"Missing fixed random negatives for {len(missing_ids)} "
+                f"{split_name} events."
+            )
+        data.neg_dst = np.asarray(
+            [int(random_one.loc[int(eid)]) for eid in data.eids],
+            dtype=np.int64,
+        )
+
+    metadata_path = protocol_dir / "temporal_split_metadata.csv.gz"
+    metadata_by_event = pd.read_csv(metadata_path).set_index("event_id")
+    attach_protocol_data(val_data, "validation", val_data)
+    attach_protocol_data(test_data, "test", test_data)
+    attach_protocol_data(inductive_val_data, "validation", val_data)
+    attach_protocol_data(inductive_test_data, "test", test_data)
 
     return (nfeats, efeats, full_data, train_data, val_data, test_data,
             inductive_val_data, inductive_test_data)

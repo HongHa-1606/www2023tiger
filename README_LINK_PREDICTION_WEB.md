@@ -14,13 +14,15 @@ Hai trang có liên kết điều hướng qua lại ở đầu trang.
 
 - **Python 3.8+** (Windows PowerShell)
 - Các file/thư mục trên phải nằm trong cùng project (giữ nguyên cấu trúc).
-- Thư viện tối thiểu để chạy web:
+- Cài các thư viện web từ [requirements.txt](requirements.txt):
   ```powershell
-  pip install flask
+  pip install -r requirements.txt
   ```
-- App tự dùng artifacts/model có sẵn, **không cần nạp model thủ công**.
-  - Nếu môi trường có đủ `torch`, `torch_scatter` và stack TIGER: app sẽ tự dùng checkpoint `.pth` có sẵn.
-  - Nếu thiếu `torch_scatter` (hoặc không khởi tạo được TIGER): app vẫn chạy và dự đoán tự động từ dữ liệu/artifacts có sẵn (chế độ fallback).
+- App tự tìm artifacts/checkpoint theo cấu trúc thư mục ở trên; **không cần nạp model thủ công**.
+  - Chế độ TIGER: khi `torch`, `torch_scatter`, mã nguồn TIGER và checkpoint `.pth` tương thích đều sẵn có, app tự chọn checkpoint trong `saved_models/`.
+  - Chế độ fallback: nếu thiếu dependency hoặc TIGER không khởi tạo/chấm điểm được, app vẫn dự đoán bằng heuristic từ `ml_wiki_talk.csv` (lịch sử tương tác, tần suất và độ phổ biến node). Đây **không phải** checkpoint TIGER và kết quả không nên diễn giải như dự đoán của TIGER. Giao diện cho biết engine đang dùng; lỗi TIGER lúc chấm điểm cũng được ghi log.
+  - Nếu chỉ có file ZIP artifacts, giải nén để có đúng đường dẫn `wiki_talk_tiger_artifacts\artifacts\config.json`, `ml_wiki_talk.csv`, `ml_wiki_talk.npy`, `ml_wiki_talk_node.npy` và các file mapping. Checkpoint trong `saved_models\` chỉ cần cho chế độ TIGER; fallback không cần checkpoint.
+  - `requirements.txt` chỉ cài dependencies cho web/fallback. Muốn chạy checkpoint TIGER, cần cài thêm `torch` và `torch_scatter` tương thích với nhau và môi trường CPU/GPU đang dùng.
 
 ## 2. Chạy cả 2 trang cùng lúc (khuyến nghị)
 
@@ -33,7 +35,7 @@ Hai trang có liên kết điều hướng qua lại ở đầu trang.
    ```powershell
    python -m venv .venv
    .\.venv\Scripts\Activate.ps1
-   pip install flask
+   pip install -r requirements.txt
    ```
 
 3. Chạy cả hai trang web bằng một lệnh:
@@ -110,7 +112,8 @@ python web_graph_analysis.py [--host 127.0.0.1] [--port 5001] [--csv PATH]
 ## 5. Xử lý sự cố nhanh
 
 - **Không mở được trang / lỗi kết nối**: kiểm tra server đang chạy và đúng host/port; thử đổi `--port` nếu cổng 5000 đang bận.
-- **Thiếu Flask**: chạy `pip install flask`.
-- **Thiếu `torch_scatter`**: app vẫn chạy ở chế độ fallback (dự đoán từ dữ liệu/artifacts có sẵn) nhưng không chạy trực tiếp checkpoint TIGER `.pth`.
+- **Thiếu thư viện web/đồ thị**: chạy `pip install -r requirements.txt`.
+- **Thiếu `torch_scatter`**: app vẫn chạy fallback bằng heuristic trên `ml_wiki_talk.csv`, nhưng không chạy trực tiếp checkpoint TIGER `.pth`. Giao diện sẽ ghi rõ engine đang dùng.
+- **Thiếu artifacts**: giải nén gói artifacts vào `wiki_talk_tiger_artifacts\` và kiểm tra có `artifacts\config.json`, `artifacts\ml_wiki_talk.csv`, mappings và hai file `.npy`. Muốn chạy TIGER thì bổ sung checkpoint `.pth` trong `artifacts\saved_models\`.
 - **Sai đường dẫn dữ liệu/model**: chạy lệnh từ đúng thư mục gốc project (`C:\Users\HP\Downloads\Phuong\www2023tiger`) để app tự tìm `edges_filtered.csv` và `wiki_talk_tiger_artifacts/artifacts`.
 - **Muốn chạy lại khi đã có server cũ**: dừng tiến trình server cũ (Ctrl+C) hoặc chạy trên một cổng khác.

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import logging
 import math
 import threading
 from collections import defaultdict
@@ -30,6 +31,7 @@ DEFAULT_ORIGINAL_CSV = Path(__file__).resolve().parent / "edges_filtered.csv"
 
 app = Flask(__name__)
 app.config["JSON_AS_ASCII"] = False
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -228,7 +230,7 @@ def build_web_state() -> WebState:
     original_nodes = load_original_nodes(original_csv_path, node2id)
 
     engine_name = "fallback"
-    engine_detail = "Su dung model/checkpoint va du lieu artifacts co san (tu dong)."
+    engine_detail = "Dang dung heuristic fallback tu du lieu artifacts."
     tiger_context = None
     ctx, err = try_build_tiger_engine(paths, config)
     if ctx is not None:
@@ -237,9 +239,9 @@ def build_web_state() -> WebState:
         engine_detail = f"Su dung checkpoint TIGER co san: {ckpt_name}."
         tiger_context = ctx
     elif err and "torch_scatter" in str(err):
-        engine_detail = "Dang dung model/du lieu artifacts co san (khong chay truc tiep .pth vi thieu torch_scatter)."
+        engine_detail = "Thieu torch_scatter; dang dung heuristic fallback tu artifacts, khong chay checkpoint TIGER."
     elif err:
-        engine_detail = f"Dang dung du lieu artifacts co san ({err})."
+        engine_detail = f"Khong khoi tao duoc TIGER ({err}); dang dung heuristic fallback tu artifacts."
 
     return WebState(paths=paths, config=config, node2id=node2id, id2node=id2node,
                     events=events, predictor=predictor, original_nodes=original_nodes,
@@ -272,9 +274,11 @@ def score_candidates(ws: WebState, src: int, candidates: List[int], t: float) ->
                 batch_size=max(64, ctx.get("bs", 64)), ms=ms,
             )
             return scores, f"TIGER ({Path(ctx['ckpt_path']).name})"
-        except Exception:
-            pass
-    return ws.predictor.score_pairs_global(src, candidates, t), "Artifacts/model data co san"
+        except Exception as exc:
+            logger.exception("TIGER scoring failed; using artifacts-based fallback.")
+            label = f"Artifacts fallback (TIGER error: {type(exc).__name__})"
+            return ws.predictor.score_pairs_global(src, candidates, t), label
+    return ws.predictor.score_pairs_global(src, candidates, t), "Artifacts heuristic fallback"
 
 
 TEMPLATE = r"""

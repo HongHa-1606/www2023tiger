@@ -242,31 +242,70 @@ def run(rank, world_size, *, prefix,
         model.load_state_dict(model_state)
         torch.save(model.state_dict(), MODEL_SAVE_PATH)  # save to the model save folder
 
+        # Rebuild temporal memory with the selected checkpoint before final evaluation.
+        model.reset()
+        model.eval()
+        model.graph = train_graph
+        uptodate_nodes = set()
+        with torch.no_grad():
+            for src_ids, dst_ids, neg_dst_ids, ts, eids, _, comp_graph in train_dl:
+                src_ids = src_ids.long().to(device)
+                dst_ids = dst_ids.long().to(device)
+                neg_dst_ids = neg_dst_ids.long().to(device)
+                ts = ts.float().to(device)
+                eids = eids.long().to(device)
+                comp_graph.to(device)
+                if restart_mode:
+                    involved_nodes = comp_graph.np_computation_graph_nodes
+                    restart_nodes = set(involved_nodes) - uptodate_nodes
+                    if restart_nodes:
+                        restart_ids = torch.tensor(list(restart_nodes)).long().to(device)
+                        model.restart(
+                            restart_ids,
+                            torch.full((len(restart_ids),), ts.min().item(), device=device),
+                        )
+                        uptodate_nodes.update(restart_nodes)
+                model.contrast_learning(
+                    src_ids, dst_ids, neg_dst_ids, ts, eids, comp_graph
+                )
+        model.flush_msg()
+        model.graph = full_graph
+        memory_state_train_end = model.save_memory_state()
+        train_uptodate_nodes = set(uptodate_nodes)
+        eval_edge_prediction(
+            model, val_dl, device, restart_mode,
+            uptodate_nodes=train_uptodate_nodes.copy()
+        )
+        model.load_memory_state(memory_state_train_end)
+        val_ranking_metrics = eval_edge_ranking(
+            model, val_dl, device, full_data, train_data, restart_mode,
+            uptodate_nodes=uptodate_nodes,
+            candidate_count=100, seed=seed
+        )
+        memory_state_val_end = model.save_memory_state()
+
         model.eval()
         model.graph = full_graph
-        if restart_mode:
-            model.msg_store.clear()
-            if warmup_steps:
-                uptodate_nodes = warmup(model, test_warmup_dl, device)
-            else:
-                uptodate_nodes = set()
-
-        memory_state_val_end = model.save_memory_state()  # save states at t_valid_end
         test_ap, test_auc = eval_edge_prediction(
             model, test_dl, device, restart_mode,
             uptodate_nodes=uptodate_nodes.copy()
         )  # memory modified
-        model.load_memory_state(memory_state_val_end)  # load states at t_valid_end
+        model.load_memory_state(
+            tuple(component.clone() for component in memory_state_val_end)
+        )
         ind_test_ap, ind_test_auc = eval_edge_prediction(
             model, ind_test_dl, device, restart_mode,
             uptodate_nodes=uptodate_nodes.copy()
         )
-        model.load_memory_state(memory_state_val_end)
+        model.load_memory_state(
+            tuple(component.clone() for component in memory_state_val_end)
+        )
         ranking_metrics = eval_edge_ranking(
             model, test_dl, device, full_data, train_data, restart_mode,
             uptodate_nodes=uptodate_nodes.copy(),
             candidate_count=100, seed=seed
         )
+        ranking_metrics = val_ranking_metrics + ranking_metrics
         logger.info(f'[Test]     ap: {    test_ap:.4f}     auc: {    test_auc:.4f}')
         logger.info(f'[Test] ind ap: {ind_test_ap:.4f} ind auc: {ind_test_auc:.4f}')
         for row in ranking_metrics:
@@ -277,10 +316,26 @@ def run(rank, world_size, *, prefix,
                 "NA" if row["hits_at_10"] is None else f"{row['hits_at_10']:.4f}"
             )
             logger.info(
-                f"[Ranking/{row['negative_type']}/{row['scope']}] "
+                f"[Ranking/{row['split']}/{row['negative_type']}/{row['scope']}] "
                 f"events={row['events']} AP={ap} AUC={auc} "
                 f"MRR={mrr} Hits@10={hits_at_10}"
             )
+        shuffled_label_auc = {
+            "validation": val_data.protocol_shuffled_auc,
+            "test": test_data.protocol_shuffled_auc,
+        }
+        logger.info(
+            "[Shuffled-label AUC] validation={:.4f}, test={:.4f}".format(
+                shuffled_label_auc["validation"], shuffled_label_auc["test"]
+            )
+        )
+        for split_name, shuffled_auc in shuffled_label_auc.items():
+            if abs(shuffled_auc - 0.5) > 0.05:
+                logger.warning(
+                    "[Shuffled-label AUC] {} deviates from 0.5: {:.4f}".format(
+                        split_name, shuffled_auc
+                    )
+                )
 
         # Save results for this run
         pickle.dump({
@@ -293,6 +348,7 @@ def run(rank, world_size, *, prefix,
         "test_auc": test_auc,
         "ind_test_auc": ind_test_auc,
         "ranking_metrics": ranking_metrics,
+        "shuffled_label_auc": shuffled_label_auc,
         "epoch_times": epoch_times,
         "train_losses": train_losses,
         "total_epoch_times": total_epoch_times
@@ -306,7 +362,8 @@ def run(rank, world_size, *, prefix,
             val_auc=best_val_auc, ind_val_auc=best_ind_val_auc,
             test_ap=test_ap, test_auc=test_auc,
             ind_test_ap=ind_test_ap, ind_test_auc=ind_test_auc,
-            ranking_metrics=ranking_metrics
+            ranking_metrics=ranking_metrics,
+            shuffled_label_auc=shuffled_label_auc,
         )
         json.dump(results, open(RESULT_SAVE_PATH, 'w'))
 

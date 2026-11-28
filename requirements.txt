@@ -1,0 +1,12 @@
+# Web apps and artifacts-based fallback.
+Flask
+numpy
+networkx
+
+# TIGER stack for Windows CPU with PyTorch 2.9.1.
+pandas
+tqdm
+scikit-learn
+torch==2.9.1
+--find-links https://data.pyg.org/whl/torch-2.9.1+cpu.html
+torch-scatter==2.1.2+pt29cpu

@@ -1,0 +1,13 @@
+{
+  "num_nodes": 8203,
+  "num_events": 25735,
+  "num_unique_directed_pairs": 13563,
+  "repeated_events": 12172,
+  "repeated_event_ratio": 0.4729745482805518,
+  "reciprocity": 0.10484406104844061,
+  "self_loops": 0,
+  "timestamp_start": "2026-10-30 08:34:28+00:00",
+  "timestamp_end": "2026-11-28 08:27:15+00:00",
+  "unique_sources": 2641,
+  "unique_targets": 7027
+}
